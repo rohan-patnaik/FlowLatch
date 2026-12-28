@@ -6,6 +6,8 @@ FlowLatch is a Wayland clipboard patch for the [community Wispr Flow Linux helpe
 
 Already using [official Wispr Flow for Linux](https://docs.wisprflow.ai/articles/6059562140-install-wispr-flow-on-linux)? Stay with the official installer for that app. FlowLatch targets a specific community package. It includes no Wispr binaries, speech service, accounts or API credentials.
 
+[See the clipboard benchmarks](benchmarks/README.md) for the timing chart, test setup and raw trial data. The comparison measures text insertion and clipboard restoration with synthetic text on one Linux PC.
+
 ## Try it
 
 You need a working **community** installation at `/opt/wispr-flow-appimage` (tested with package `1.0.5+wispr1.6.1337-1` on Omarchy x86-64), Wayland with `ext-data-control-v1`, and the input permissions already required by that helper. The launcher checks the package before running. A different build will be refused. Do not downgrade your installation to use this patch.
