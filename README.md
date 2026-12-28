@@ -1,0 +1,50 @@
+# FlowLatch
+
+**Copy a link, dictate a sentence, then paste the link.**
+
+FlowLatch is a Wayland clipboard patch for the [community Wispr Flow Linux helper](https://github.com/wispr-flow-linux/helper). It borrows the regular clipboard to insert speech and restores what you copied. If you copy something new during insertion, that newer copy takes priority.
+
+Already using [official Wispr Flow for Linux](https://docs.wisprflow.ai/articles/6059562140-install-wispr-flow-on-linux)? Stay with the official installer for that app. FlowLatch targets a specific community package. It includes no Wispr binaries, speech service, accounts or API credentials.
+
+## Try it
+
+You need a working **community** installation at `/opt/wispr-flow-appimage` (tested with package `1.0.5+wispr1.6.1337-1` on Omarchy x86-64), Wayland with `ext-data-control-v1`, and the input permissions already required by that helper. The launcher checks the package before running. A different build will be refused. Do not downgrade your installation to use this patch.
+
+Use Rust and Cargo, a Linux build toolchain, Python 3.11+, Bash, curl, tar, coreutils, jq, Sway, wl-clipboard and wtype. Build as your desktop user on a Linux filesystem. Choose a fresh directory with space for the Rust build.
+
+```bash
+git clone https://github.com/rohan-patnaik/FlowLatch.git
+cd FlowLatch
+build="$HOME/.local/share/flowlatch-build"
+./build.sh "$build"
+./run.py "$build" --check
+```
+
+The build verifies the upstream archive, replaces two backend files, runs the locked Rust tests and checks the clipboard in a private headless compositor. The check command stages a disposable launcher and prints the helper digest without starting Flow.
+
+Finish any dictation and quit the community app normally. Then run the following in the same terminal, keeping it open while you use Flow.
+
+```bash
+./run.py "$build"
+```
+
+Try copying a harmless URL. Dictate in an empty editor, wait for insertion to finish, then press Ctrl+V. The sentence should appear once, followed by the URL. To return to the packaged helper, quit Flow and open the original launcher. This wrapper leaves the package, shortcuts and autostart files alone. It runs the existing app with its usual profile, network behavior, logging and permissions.
+
+## How it works
+
+- Save the regular clipboard's advertised formats in memory. Leave the primary selection alone. Use accessibility for selected text, avoiding a synthesized Ctrl+C in terminals.
+- Offer plain text and optional HTML with a sensitive-content hint. Some clipboard managers ignore this hint.
+- Send the paste shortcut. Allow at least 380 ms for a delayed reader, then require 160 ms of quiet after the last read, up to 1.6 seconds. Report a timeout if nothing reads the offer.
+- Restore the saved formats only while still owning the clipboard. Even a new copy of the same text can replace the temporary offer.
+
+The patch declines insertion on recognized protected selections, unsupported formats, more than 64 formats, over 32 MiB of combined data or reads taking over 800 ms. It adds no clipboard history. Other apps with clipboard access may still see temporary text. Wayland has no atomic clipboard swap or reliable editor acknowledgement. A competing clipboard manager, one-shot source, stalled editor or immediate paste can race restoration. The restored offer lasts until another copy or helper exit.
+
+## Regression tests
+
+The headless suite covers a watcher reading before a delayed editor, rich text, Unicode, repeated dictation, concurrent copies, failed keystrokes, protected content, empty and binary selections, and primary selection isolation.
+
+For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture uses a blank contenteditable field, synthetic text and a second paste 600 ms after the first shortcut. It checks the exact final text without a microphone or cloud account.
+
+## Provenance
+
+Based on [helper v0.1.4](https://github.com/wispr-flow-linux/helper/tree/7af90281f5cc61d2e2a7f2f8a3def1389ac00710). See [the upstream dedication](UPSTREAM-UNLICENSE). This independent project is unaffiliated with Wispr.
