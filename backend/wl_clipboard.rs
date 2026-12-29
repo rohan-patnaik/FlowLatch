@@ -72,8 +72,16 @@ impl State {
         // Read the mandatory formats first. Firefox on XWayland sometimes
         // leaves two conversion pipes open without sending a single byte.
         let image = firefox_image(&self.formats);
+        // GTK's Copy Image offer advertises a whole conversion menu. Three
+        // full BMP reads and an AVIF encode can consume the entire deadline.
+        // Only collapse this specific bundle. A missing or truncated PNG
+        // must still abort the entire snapshot before changing ownership.
+        let conversions = image && gtk_image_bundle(&self.formats);
         let optional = |m: &str| image && matches!(m, "text/_moz_htmlcontext" | "image/tiff");
         let mut formats: Vec<_> = self.formats.iter().collect();
+        if conversions {
+            formats.retain(|m| !gtk_image_conversion(m));
+        }
         formats.sort_by_key(|m| optional(m));
         'format: for mime in formats {
             // X11 control targets do not represent clipboard contents. Asking
@@ -164,14 +172,62 @@ fn firefox_image(formats: &[String]) -> bool {
     formats.iter().any(|m| m == "image/png") && formats.iter().any(|m| m == "text/_moz_htmlcontext")
 }
 
+fn gtk_image_bundle(formats: &[String]) -> bool {
+    [
+        "text/_moz_htmlinfo",
+        "image/bmp",
+        "image/x-bmp",
+        "image/x-MS-bmp",
+    ]
+    .iter()
+    .all(|target| formats.iter().any(|m| m == target))
+}
+
+// Explicit allowlist of derived encodings. Preserve HTML, URLs, metadata,
+// unknown payloads and the lossless PNG, including their preference order.
+fn gtk_image_conversion(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/bmp"
+            | "image/x-bmp"
+            | "image/x-MS-bmp"
+            | "image/x-icon"
+            | "image/x-ico"
+            | "image/x-win-bitmap"
+            | "image/vnd.microsoft.icon"
+            | "application/ico"
+            | "image/ico"
+            | "image/icon"
+            | "text/ico"
+            | "image/avif"
+            | "image/jpeg"
+            | "image/tiff"
+            | "image/webp"
+    )
+}
+
 // Firefox can advertise an empty _moz_htmlcontext and an unservable
 // TIFF alongside a valid PNG. Preserve the entire live offer, including
 // lazy formats, by leaving it with its owner. Never type Return or Tab.
 fn direct_image_text(formats: &[String], text: &str) -> bool {
-    firefox_image(formats)
-        && !text.is_empty()
-        && text.len() <= 4096
-        && !text.chars().any(char::is_control)
+    if !firefox_image(formats) || text.is_empty() || text.len() > 4096 {
+        return false;
+    }
+    // wtype assigns successive physical codes to distinct characters.
+    // The 14th maps to Backspace, the 15th to Tab. Electron can act on
+    // the physical key even when the symbol is printable. Decide before
+    // sending any keys so the alternative paste cannot duplicate input.
+    let mut distinct = 0u128;
+    for byte in text.bytes() {
+        if !byte.is_ascii_graphic() && byte != b' ' {
+            return false;
+        }
+        distinct |= 1u128 << byte;
+        if distinct.count_ones() >= 14 {
+            return false;
+        }
+    }
+    true
 }
 
 fn type_literal(text: &str) -> Result<()> {
@@ -468,7 +524,11 @@ mod tests {
     #[test]
     fn firefox_image_route() {
         let formats = vec!["image/png".into(), "text/_moz_htmlcontext".into()];
-        assert!(direct_image_text(&formats, "Hello, Ω!"));
+        assert!(direct_image_text(&formats, "Hello, world!"));
+        assert!(!direct_image_text(&formats, "First line Second Ω. "));
+        assert!(direct_image_text(&formats, "abcdefghijklmabcdefghijklm"));
+        assert!(!direct_image_text(&formats, "abcdefghijklmn"));
+        assert!(!direct_image_text(&formats, "First line Second. "));
         for input in [
             "",
             "Enter\n",
@@ -569,6 +629,50 @@ mod tests {
                 assert_eq!(paste_bytes(&["-t", "image/tiff"]), tiff);
             }
         }
+        // Firefox on GTK advertises many aliases, some twice on XWayland.
+        // Simulate conversions that never answer, even before the PNG.
+        let mut gtk = firefox_offer(b"context", b"stall-fixture");
+        for target in [
+            "image/bmp",
+            "image/x-bmp",
+            "image/x-MS-bmp",
+            "image/x-icon",
+            "image/avif",
+            "image/jpeg",
+            "image/webp",
+            "image/bmp",
+        ] {
+            gtk.insert(0, (target.into(), b"stall-fixture".to_vec()));
+        }
+        gtk.push(("text/_moz_htmlinfo".into(), b"info".to_vec()));
+        gtk.push(("application/x-note".into(), b"note".to_vec()));
+        let owner = serve(gtk.clone());
+        let mut gtk_reader = None;
+        paste("first\nsecond", None, || {
+            gtk_reader = Some(std::thread::spawn(|| {
+                assert_eq!(paste_bytes(&["-t", "text/plain"]), b"first\nsecond")
+            }));
+            Ok(())
+        })
+        .unwrap();
+        gtk_reader.unwrap().join().unwrap();
+        owner.join().unwrap();
+        assert_eq!(paste_bytes(&["-l"]), b"text/html\ntext/_moz_htmlcontext\nimage/png\ntext/_moz_htmlinfo\napplication/x-note\n");
+        assert_eq!(paste_bytes(&["-t", "image/png"]), PNG);
+        assert_eq!(paste_bytes(&["-t", "application/x-note"]), b"note");
+        for target in ["image/png", "application/x-note", "text/_moz_htmlinfo"] {
+            let mut broken = gtk.clone();
+            broken.iter_mut().find(|(m, _)| m == target).unwrap().1 = if target == "image/png" {
+                PNG[..40].to_vec()
+            } else {
+                b"stall-fixture".to_vec()
+            };
+            let owner = serve(broken);
+            assert!(paste("first\nsecond", None, || panic!("unexpected shortcut")).is_err());
+            assert!(!owner.is_finished());
+            copy(&["next"]);
+            owner.join().unwrap();
+        }
         // Incomplete or unrelated transfers must leave the owner alone.
         for (index, bytes) in [
             (0, &b"stall-fixture"[..]),
@@ -621,10 +725,7 @@ fn test_editor() {
     let (_secret, _queue, _manager, _device) = test_offer(protected);
     assert!(paste("protected\ntext", None, || panic!()).is_err());
     let (mut owner, mut q, _manager, _device) = test_offer(image);
-    paste("Dictation! Ω, 123. ", None, || {
-        panic!("unexpected shortcut")
-    })
-    .unwrap();
+    paste("Dictation! 123. ", None, || panic!("unexpected shortcut")).unwrap();
     owner.sync(&mut q).unwrap();
     assert!(owner.owner.is_some(), "original image lost ownership");
     assert!(owner.last_read.is_none(), "original image was read");
@@ -641,6 +742,8 @@ fn test_editor() {
         }
     };
     let image_owner = serve(firefox_offer(b"stall-fixture", b"stall-fixture"));
+    paste("First line Second. ", None, key).unwrap();
+    paste("First line Second Ω. ", None, key).unwrap();
     paste("First line\n\nSecond Ω. ", None, key).unwrap();
     image_owner.join().unwrap();
     let restored = Command::new("wl-paste")

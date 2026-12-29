@@ -1,0 +1,23 @@
+firefox_backend,run_order_within_backend,helper,input,wait_before_inspection_s,exact_text,identical_png,ctrl_v_png,ctrl_v_duplicate_text
+Wayland,1,FlowLatch,ASCII line,2.5,1,1,1,0
+Wayland,2,Wispr Flow,ASCII line,2.5,1,0,0,1
+Wayland,3,FlowLatch,Unicode line,2.5,1,1,1,0
+Wayland,4,Wispr Flow,Unicode line,5.0,1,0,0,1
+Wayland,5,Wispr Flow,paragraphs,2.5,1,0,0,1
+Wayland,6,FlowLatch,paragraphs,2.5,1,1,1,0
+Wayland,7,FlowLatch,paragraphs,2.5,1,1,1,0
+Wayland,8,Wispr Flow,paragraphs,5.0,1,0,0,1
+Wayland,9,FlowLatch,paragraphs,2.5,1,1,1,0
+Wayland,10,Wispr Flow,paragraphs,2.5,1,0,0,1
+Wayland,11,Wispr Flow,paragraphs,2.5,1,0,0,1
+Wayland,12,FlowLatch,paragraphs,5.0,1,1,1,0
+Wayland,13,Wispr Flow,paragraphs,2.5,1,0,0,1
+Wayland,14,FlowLatch,paragraphs,2.5,1,1,1,0
+XWayland,1,Wispr Flow,paragraphs,2.5,1,0,0,1
+XWayland,2,FlowLatch,paragraphs,2.5,1,1,1,0
+XWayland,3,FlowLatch,paragraphs,2.5,1,1,1,0
+XWayland,4,Wispr Flow,paragraphs,5.0,1,0,0,1
+XWayland,5,FlowLatch,paragraphs,2.5,1,1,1,0
+XWayland,6,Wispr Flow,paragraphs,2.5,1,0,0,1
+XWayland,7,Wispr Flow,paragraphs,2.5,1,0,0,1
+XWayland,8,FlowLatch,paragraphs,5.0,1,1,1,0

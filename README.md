@@ -6,6 +6,8 @@ FlowLatch is a Wayland clipboard patch for the [community Wispr Flow Linux helpe
 
 Already using [official Wispr Flow for Linux](https://docs.wisprflow.ai/articles/6059562140-install-wispr-flow-on-linux)? Stay with the official installer for that app. FlowLatch targets a specific community package. It includes no Wispr binaries, speech service, accounts or API credentials.
 
+[Firefox image test and trial data](benchmarks/firefox-image.md)
+
 [See the clipboard benchmarks](benchmarks/README.md) for the timing chart, test setup and raw trial data. The comparison measures text insertion and clipboard restoration with synthetic text on one Linux PC.
 
 ## Try it
@@ -34,9 +36,11 @@ Try copying a harmless URL. Dictate in an empty editor, wait for insertion to fi
 
 ## How it works
 
-- For a single line of up to 4,096 UTF-8 bytes without control characters and a Firefox image offering both PNG and Mozilla HTML context, leave the clipboard with Firefox. Send plain text over stdin to `/usr/bin/wtype`. This requires Wayland virtual keyboard support. Keep the editor focused until insertion finishes. A shortcut or focus change can interrupt typing. No automatic retry follows an attempted delivery.
+- For a single line of up to 4,096 printable ASCII characters with at most 13 distinct characters and a Firefox image offering both PNG and Mozilla HTML context, leave the clipboard with Firefox. Send plain text over stdin to `/usr/bin/wtype`. This requires Wayland virtual keyboard support. Keep the editor focused until insertion finishes. A shortcut or focus change can interrupt typing. No automatic retry follows an attempted delivery.
 - Otherwise, save the regular clipboard's distinct payload formats in memory, skipping the X11 `SAVE_TARGETS` control request. Leave the primary selection alone. Use accessibility for selected text, avoiding a synthesized Ctrl+C in terminals.
-- Paste multiline dictation in one operation so paragraph breaks and tabs stay in the text. FlowLatch sends no Enter or Tab keystrokes. For Firefox images, save the PNG and other required formats first. After checking the PNG header and end marker, allow 150 ms each for Mozilla HTML context and TIFF to start. Firefox sometimes advertises these formats without delivering any bytes. A format that never starts within that window is omitted from the restored selection. If it starts and stalls, cancel the paste.
+- Paste Unicode, lines with 14 or more distinct characters and multiline dictation in one operation so paragraph breaks and tabs stay in the text. This avoids virtual key codes that Electron may interpret as Backspace, Tab or Enter.
+- When Firefox offers Mozilla HTML context, HTML info, PNG and all three GTK bitmap aliases, keep the lossless PNG, HTML, page metadata and unrelated formats. Skip the known BMP, icon, JPEG, AVIF, TIFF and WebP conversions. Generating them can exhaust the transfer budget. After a clipboard insertion an app that accepts only a skipped encoding may need you to copy the image again.
+- For Firefox images, save the PNG and other required formats first. After checking the PNG header and end marker, allow 150 ms each for Mozilla HTML context and any remaining TIFF to start. Firefox sometimes advertises these formats without delivering any bytes. A format that never starts within that window is omitted from the restored selection. If it starts and stalls, cancel the paste.
 - Offer plain text and optional HTML with a sensitive-content hint. Some clipboard managers ignore this hint.
 - Send the paste shortcut. Allow at least 380 ms for a delayed reader, then require 160 ms of quiet after the last read, up to 1.6 seconds. Report a timeout if nothing reads the offer.
 - Restore the saved formats only while still owning the clipboard. Even a new copy of the same text can replace the temporary offer.
@@ -47,7 +51,7 @@ The patch declines recognized protected selections and offers with more than 64 
 
 The headless suite checks PNG and HTML restoration with stalled Firefox conversions, preservation of responsive formats, refusal on partial transfers, a watcher reading before a delayed editor, rich text, Unicode, repeated dictation, concurrent copies, failed keystrokes, protected content, empty and binary selections, and primary selection isolation.
 
-For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture checks that single-line input leaves a Firefox-style image with its owner, then verifies a multiline paste with a blank line, Unicode, exact PNG restoration and no Enter or Tab key events. It also checks a manual link paste 600 ms after the final dictation shortcut. It checks the exact final text without a microphone or cloud account.
+For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture checks that short printable ASCII input leaves a Firefox-style image with its owner, then verifies a multiline paste with a blank line, Unicode, exact PNG restoration and no Enter, Tab or Backspace key events. It also checks a manual link paste 600 ms after the final dictation shortcut. It checks the exact final text without a microphone or cloud account.
 
 ## Provenance
 
