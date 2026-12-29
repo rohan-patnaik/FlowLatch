@@ -4,7 +4,11 @@ const fs = require('node:fs');
 if (!process.env.XDG_RUNTIME_DIR?.includes('/wispr-test.')) process.exit(2);
 app.whenReady().then(async () => {
   const win = new BrowserWindow({width: 450, height: 350});
-  const html = '<div id="box" style="white-space:pre-wrap" contenteditable="true"></div><script>box.focus()</script>';
+  const html = `<div id="box" style="white-space:pre-wrap" contenteditable="true"></div><script>window.unexpectedKey = false;
+    document.addEventListener("keydown", event => {
+      if (["Enter", "Tab"].includes(event.key)) window.unexpectedKey = true;
+    });
+    box.focus()</script>`;
   await win.loadURL('data:text/html,' + encodeURIComponent(html));
   win.focus();
   const page = code => win.webContents.executeJavaScript(code);
@@ -15,7 +19,8 @@ app.whenReady().then(async () => {
   for (let i = 0; i < 100; i++) {
     const text = await page('document.querySelector("#box").innerText');
     if (text.endsWith('example.org') && text.length > 19) {
-      app.exit(text === 'Dictation! Ω, 123. dictation https://example.org' ? 0 : 1);
+      const exact = text === 'Dictation! Ω, 123. First line\n\nSecond Ω. dictation https://example.org';
+      app.exit(exact && !await page('window.unexpectedKey') ? 0 : 1);
       return;
     }
     await pause();

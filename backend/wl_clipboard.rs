@@ -30,6 +30,8 @@ struct State {
     owner: Option<Source>,
     last_read: Option<Instant>,
     finished: bool,
+    #[cfg(test)]
+    stalled: Vec<std::os::fd::OwnedFd>,
 }
 
 impl State {
@@ -66,8 +68,14 @@ impl State {
         };
         let deadline = Instant::now() + Duration::from_millis(800);
         let mut remaining = LIMIT;
-        let mut saved = vec![];
-        for mime in &self.formats {
+        let mut saved: Data = vec![];
+        // Read the mandatory formats first. Firefox on XWayland sometimes
+        // leaves two conversion pipes open without sending a single byte.
+        let image = firefox_image(&self.formats);
+        let optional = |m: &str| image && matches!(m, "text/_moz_htmlcontext" | "image/tiff");
+        let mut formats: Vec<_> = self.formats.iter().collect();
+        formats.sort_by_key(|m| optional(m));
+        'format: for mime in formats {
             // X11 control targets do not represent clipboard contents. Asking
             // for SAVE_TARGETS can stall XWayland indefinitely.
             if mime == "SAVE_TARGETS" || saved.iter().any(|(m, _)| m == mime) {
@@ -77,27 +85,51 @@ impl State {
             offer.receive(mime.clone(), output.as_fd());
             drop(output);
             conn.flush().map_err(|_| "clipboard receive failed")?;
+            let may_skip = optional(mime)
+                && saved
+                    .iter()
+                    .any(|(name, data)| name == "image/png" && complete_png(data));
+            let first_byte = Instant::now() + Duration::from_millis(150);
             let mut bytes = vec![];
             let mut buf = [0; 16384];
             loop {
-                let timeout = deadline
+                let can_skip = may_skip && bytes.is_empty() && first_byte < deadline;
+                let until = if can_skip { first_byte } else { deadline };
+                let timeout = until
                     .checked_duration_since(Instant::now())
                     .ok_or("clipboard timeout")?;
                 input
                     .set_read_timeout(Some(timeout))
                     .map_err(|_| "clipboard timeout")?;
-                let n = input.read(&mut buf).map_err(|_| "clipboard read failed")?;
+                let n = match input.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e)
+                        if can_skip
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                    {
+                        continue 'format
+                    }
+                    Err(_) => return Err("clipboard read failed".into()),
+                };
                 if n == 0 {
                     break;
                 }
                 remaining = remaining.checked_sub(n).ok_or("clipboard too large")?;
                 bytes.extend_from_slice(&buf[..n]);
             }
+            if image && mime == "image/png" && !complete_png(&bytes) {
+                return Err("incomplete Firefox image".into());
+            }
             saved.push((mime.clone(), bytes));
         }
         if saved.is_empty() {
             return Err("no clipboard payload".into());
         }
+        // Preserve the source’s format preference order after probing.
+        saved.sort_by_key(|(mime, _)| self.formats.iter().position(|m| m == mime));
         Ok(saved)
     }
 
@@ -120,12 +152,23 @@ impl State {
     }
 }
 
+// Reject empty and truncated transfers before treating the PNG as the
+// restorable image. This is a framing check, not an image decoder.
+fn complete_png(bytes: &[u8]) -> bool {
+    bytes.len() >= 57
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+}
+
+fn firefox_image(formats: &[String]) -> bool {
+    formats.iter().any(|m| m == "image/png") && formats.iter().any(|m| m == "text/_moz_htmlcontext")
+}
+
 // Firefox can advertise an empty _moz_htmlcontext and an unservable
 // TIFF alongside a valid PNG. Preserve the entire live offer, including
 // lazy formats, by leaving it with its owner. Never type Return or Tab.
 fn direct_image_text(formats: &[String], text: &str) -> bool {
-    formats.iter().any(|m| m == "image/png")
-        && formats.iter().any(|m| m == "text/_moz_htmlcontext")
+    firefox_image(formats)
         && !text.is_empty()
         && text.len() <= 4096
         && !text.chars().any(char::is_control)
@@ -296,6 +339,15 @@ impl Dispatch<Source, Data> for State {
             SourceEvent::Cancelled if state.owner.as_ref() == Some(src) => state.owner = None,
             SourceEvent::Send { mime_type, fd } => {
                 if let Some((_, bytes)) = data.iter().find(|(m, _)| m == &mime_type) {
+                    #[cfg(test)]
+                    if bytes == b"stall-fixture" || bytes == b"partial-fixture" {
+                        let mut pipe = std::fs::File::from(fd);
+                        if bytes == b"partial-fixture" {
+                            pipe.write_all(b"partial").unwrap();
+                        }
+                        state.stalled.push(pipe.into());
+                        return;
+                    }
                     // A client may not drain the pipe. Never stall keyboard input.
                     send(fd, bytes);
                     if mime_type != SECRET {
@@ -365,6 +417,33 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 }
 wayland_client::delegate_noop!(State:ignore Manager);
 wayland_client::delegate_noop!(State:ignore WlSeat);
+
+#[cfg(test)]
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 96, 0, 0, 0, 4, 0,
+    1, 246, 23, 56, 85, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[cfg(test)]
+fn firefox_offer(context: &[u8], tiff: &[u8]) -> Data {
+    vec![
+        ("text/html".into(), b"<img>".to_vec()),
+        ("text/_moz_htmlcontext".into(), context.to_vec()),
+        ("image/png".into(), PNG.to_vec()),
+        ("image/tiff".into(), tiff.to_vec()),
+        ("SAVE_TARGETS".into(), vec![]),
+    ]
+}
+
+#[cfg(test)]
+fn serve(data: Data) -> std::thread::JoinHandle<()> {
+    let (mut owner, mut queue, manager, device) = test_offer(data);
+    std::thread::spawn(move || {
+        let _keep = (manager, device);
+        while owner.owner.is_some() && queue.blocking_dispatch(&mut owner).is_ok() {}
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -455,18 +534,55 @@ mod tests {
         assert_eq!(paste_bytes(&["--type", "image/png"]), b"binary-placeholder");
         // Exercise a real multi-format source. SAVE_TARGETS is a control
         // target and must never be advertised by the restored source.
-        let (mut owner, mut queue, manager, device) = test_offer(vec![
+        let thread = serve(vec![
             ("text/plain".into(), b"link".to_vec()),
             ("SAVE_TARGETS".into(), vec![]),
         ]);
-        let thread = std::thread::spawn(move || {
-            let _keep = (manager, device);
-            while owner.owner.is_some() && queue.blocking_dispatch(&mut owner).is_ok() {}
-        });
         assert!(paste("test", None, || Err("chord".into())).is_err());
         assert_eq!(paste_bytes(&["-t", "text/plain"]), b"link");
         assert_eq!(paste_bytes(&["-l"]), b"text/plain\n");
         thread.join().unwrap();
+        for (context, tiff) in [
+            (&b"stall-fixture"[..], &b"stall-fixture"[..]),
+            (b"html context", b"tiff data"),
+        ] {
+            let owner = serve(firefox_offer(context, tiff));
+            let mut reader = None;
+            paste("first\n\nΩ\tsecond", None, || {
+                reader = Some(std::thread::spawn(|| {
+                    assert_eq!(
+                        paste_bytes(&["-t", "text/plain"]),
+                        "first\n\nΩ\tsecond".as_bytes()
+                    )
+                }));
+                Ok(())
+            })
+            .unwrap();
+            reader.unwrap().join().unwrap();
+            owner.join().unwrap();
+            assert_eq!(paste_bytes(&["-t", "image/png"]), PNG);
+            assert_eq!(paste_bytes(&["-t", "text/html"]), b"<img>");
+            if context == b"stall-fixture" {
+                assert_eq!(paste_bytes(&["-l"]), b"text/html\nimage/png\n");
+            } else {
+                assert_eq!(paste_bytes(&["-t", "text/_moz_htmlcontext"]), context);
+                assert_eq!(paste_bytes(&["-t", "image/tiff"]), tiff);
+            }
+        }
+        // Incomplete or unrelated transfers must leave the owner alone.
+        for (index, bytes) in [
+            (0, &b"stall-fixture"[..]),
+            (2, &PNG[..40]),
+            (3, b"partial-fixture"),
+        ] {
+            let mut image = firefox_offer(b"context", b"tiff");
+            image[index].1 = bytes.to_vec();
+            let owner = serve(image);
+            assert!(paste("first\nsecond", None, || panic!("unexpected shortcut")).is_err());
+            assert!(!owner.is_finished());
+            copy(&["next"]);
+            owner.join().unwrap();
+        }
         copy(&["--clear"]);
         assert!(paste("test", None, || Ok(())).is_err());
         assert!(!Command::new("wl-paste").output().unwrap().status.success());
@@ -499,17 +615,11 @@ fn test_editor() {
         .unwrap()
         .starts_with("wayland-"));
     // No dispatch while pasting. Any snapshot attempt would time out.
-    let image = vec![
-        ("text/html".into(), b"<img>".to_vec()),
-        ("text/_moz_htmlcontext".into(), vec![]),
-        ("image/png".into(), b"fixture".to_vec()),
-        ("image/tiff".into(), vec![]),
-        ("SAVE_TARGETS".into(), vec![]),
-    ];
+    let image = firefox_offer(b"stall-fixture", b"stall-fixture");
     let mut protected = image.clone();
     protected.push((SECRET.into(), b"secret".to_vec()));
     let (_secret, _queue, _manager, _device) = test_offer(protected);
-    assert!(paste("protected", None, || panic!()).is_err());
+    assert!(paste("protected\ntext", None, || panic!()).is_err());
     let (mut owner, mut q, _manager, _device) = test_offer(image);
     paste("Dictation! Ω, 123. ", None, || {
         panic!("unexpected shortcut")
@@ -518,11 +628,6 @@ fn test_editor() {
     owner.sync(&mut q).unwrap();
     assert!(owner.owner.is_some(), "original image lost ownership");
     assert!(owner.last_read.is_none(), "original image was read");
-    assert!(Command::new("wl-copy")
-        .arg("https://example.org")
-        .status()
-        .unwrap()
-        .success());
     let key = || {
         if Command::new("wtype")
             .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
@@ -535,6 +640,20 @@ fn test_editor() {
             Err("chord".into())
         }
     };
+    let image_owner = serve(firefox_offer(b"stall-fixture", b"stall-fixture"));
+    paste("First line\n\nSecond Ω. ", None, key).unwrap();
+    image_owner.join().unwrap();
+    let restored = Command::new("wl-paste")
+        .args(["-n", "-t", "image/png"])
+        .output()
+        .unwrap();
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, PNG);
+    assert!(Command::new("wl-copy")
+        .arg("https://example.org")
+        .status()
+        .unwrap()
+        .success());
     let mut started = None;
     paste("dictation ", None, || {
         started = Some(Instant::now());
