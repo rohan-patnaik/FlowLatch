@@ -15,7 +15,7 @@ app.whenReady().then(async () => {
   for (let i = 0; i < 100; i++) {
     const text = await page('document.querySelector("#box").innerText');
     if (text.endsWith('example.org') && text.length > 19) {
-      app.exit(text === 'dictation https://example.org' ? 0 : 1);
+      app.exit(text === 'Dictation! Ω, 123. dictation https://example.org' ? 0 : 1);
       return;
     }
     await pause();

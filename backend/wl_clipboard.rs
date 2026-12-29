@@ -41,13 +41,13 @@ impl State {
         Ok(())
     }
 
-    fn snapshot(&self, conn: &Connection) -> Result<Data> {
+    fn validate(&self) -> Result<()> {
         if self.generation == 0 {
             return Err("missing initial clipboard event".into());
         }
-        let Some(offer) = &self.selection else {
-            return Ok(vec![]);
-        };
+        if self.selection.is_none() {
+            return Ok(());
+        }
         if self.formats.is_empty()
             || self.formats.len() > 64
             || self
@@ -57,10 +57,22 @@ impl State {
         {
             return Err("protected or unsupported clipboard".into());
         }
+        Ok(())
+    }
+
+    fn snapshot(&self, conn: &Connection) -> Result<Data> {
+        let Some(offer) = &self.selection else {
+            return Ok(vec![]);
+        };
         let deadline = Instant::now() + Duration::from_millis(800);
         let mut remaining = LIMIT;
         let mut saved = vec![];
         for mime in &self.formats {
+            // X11 control targets do not represent clipboard contents. Asking
+            // for SAVE_TARGETS can stall XWayland indefinitely.
+            if mime == "SAVE_TARGETS" || saved.iter().any(|(m, _)| m == mime) {
+                continue;
+            }
             let (mut input, output) = UnixStream::pair().map_err(|_| "clipboard socket")?;
             offer.receive(mime.clone(), output.as_fd());
             drop(output);
@@ -82,6 +94,9 @@ impl State {
                 bytes.extend_from_slice(&buf[..n]);
             }
             saved.push((mime.clone(), bytes));
+        }
+        if saved.is_empty() {
+            return Err("no clipboard payload".into());
         }
         Ok(saved)
     }
@@ -105,6 +120,47 @@ impl State {
     }
 }
 
+// Firefox can advertise an empty _moz_htmlcontext and an unservable
+// TIFF alongside a valid PNG. Preserve the entire live offer, including
+// lazy formats, by leaving it with its owner. Never type Return or Tab.
+fn direct_image_text(formats: &[String], text: &str) -> bool {
+    formats.iter().any(|m| m == "image/png")
+        && formats.iter().any(|m| m == "text/_moz_htmlcontext")
+        && !text.is_empty()
+        && text.len() <= 4096
+        && !text.chars().any(char::is_control)
+}
+
+fn type_literal(text: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    // No shell, command-line text or diagnostics containing the dictation.
+    let mut child = Command::new("/usr/bin/wtype")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "direct input unavailable")?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("direct input pipe")?
+        .write_all(text.as_bytes());
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() && sent.is_ok() => return Ok(()),
+            Ok(Some(_)) => return Err("direct input failed".into()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("direct input interrupted".into());
+            }
+        }
+    }
+}
+
 pub fn paste(text: &str, html: Option<&str>, chord: impl FnOnce() -> Result<()>) -> Result<()> {
     let conn = Connection::connect_to_env().map_err(|_| "Wayland unavailable")?;
     let (globals, mut q) = registry_queue_init::<State>(&conn).map_err(|_| "Wayland registry")?;
@@ -118,6 +174,11 @@ pub fn paste(text: &str, html: Option<&str>, chord: impl FnOnce() -> Result<()>)
     let device = manager.get_data_device(&seat, &handle, ());
     let mut state = State::default();
     state.sync(&mut q)?;
+    state.validate()?;
+    if direct_image_text(&state.formats, text) {
+        // Do not retry by pasting after a partial keyboard delivery.
+        return type_literal(text);
+    }
     let version = state.generation;
     let saved = state.snapshot(&conn)?;
     let mut data = vec![
@@ -326,6 +387,25 @@ mod tests {
         out.stdout
     }
     #[test]
+    fn firefox_image_route() {
+        let formats = vec!["image/png".into(), "text/_moz_htmlcontext".into()];
+        assert!(direct_image_text(&formats, "Hello, Ω!"));
+        for input in [
+            "",
+            "Enter\n",
+            "a\rb",
+            "Select\t",
+            "a\0b",
+            "\x1b",
+            &"x".repeat(4097),
+        ] {
+            assert!(!direct_image_text(&formats, input));
+        }
+        assert!(!direct_image_text(&formats[..1], "ordinary image"));
+        assert!(!direct_image_text(&formats[1..], "html only"));
+    }
+
+    #[test]
     #[ignore = "requires private headless Sway"]
     fn isolated_wayland() {
         assert!(std::env::var("XDG_RUNTIME_DIR")
@@ -373,12 +453,41 @@ mod tests {
         copy(&["--type", "image/png", "binary-placeholder"]);
         assert!(paste("test", None, || Ok(())).is_err());
         assert_eq!(paste_bytes(&["--type", "image/png"]), b"binary-placeholder");
+        // Exercise a real multi-format source. SAVE_TARGETS is a control
+        // target and must never be advertised by the restored source.
+        let (mut owner, mut queue, manager, device) = test_offer(vec![
+            ("text/plain".into(), b"link".to_vec()),
+            ("SAVE_TARGETS".into(), vec![]),
+        ]);
+        let thread = std::thread::spawn(move || {
+            let _keep = (manager, device);
+            while owner.owner.is_some() && queue.blocking_dispatch(&mut owner).is_ok() {}
+        });
+        assert!(paste("test", None, || Err("chord".into())).is_err());
+        assert_eq!(paste_bytes(&["-t", "text/plain"]), b"link");
+        assert_eq!(paste_bytes(&["-l"]), b"text/plain\n");
+        thread.join().unwrap();
         copy(&["--clear"]);
         assert!(paste("test", None, || Ok(())).is_err());
         assert!(!Command::new("wl-paste").output().unwrap().status.success());
         assert_eq!(paste_bytes(&["--primary"]), b"untouched");
     }
 }
+#[cfg(test)]
+fn test_offer(data: Data) -> (State, wayland_client::EventQueue<State>, Manager, Device) {
+    let conn = Connection::connect_to_env().unwrap();
+    let (globals, mut queue) = registry_queue_init::<State>(&conn).unwrap();
+    let handle = queue.handle();
+    let manager: Manager = globals.bind(&handle, 1..=1, ()).unwrap();
+    let seat: WlSeat = globals.bind(&handle, 1..=9, ()).unwrap();
+    let device = manager.get_data_device(&seat, &handle, ());
+    let mut owner = State::default();
+    owner.sync(&mut queue).unwrap();
+    owner.replace(&manager, &device, &handle, data);
+    owner.sync(&mut queue).unwrap();
+    (owner, queue, manager, device)
+}
+
 #[test]
 #[ignore]
 fn test_editor() {
@@ -389,6 +498,26 @@ fn test_editor() {
     assert!(std::env::var("WAYLAND_DISPLAY")
         .unwrap()
         .starts_with("wayland-"));
+    // No dispatch while pasting. Any snapshot attempt would time out.
+    let image = vec![
+        ("text/html".into(), b"<img>".to_vec()),
+        ("text/_moz_htmlcontext".into(), vec![]),
+        ("image/png".into(), b"fixture".to_vec()),
+        ("image/tiff".into(), vec![]),
+        ("SAVE_TARGETS".into(), vec![]),
+    ];
+    let mut protected = image.clone();
+    protected.push((SECRET.into(), b"secret".to_vec()));
+    let (_secret, _queue, _manager, _device) = test_offer(protected);
+    assert!(paste("protected", None, || panic!()).is_err());
+    let (mut owner, mut q, _manager, _device) = test_offer(image);
+    paste("Dictation! Ω, 123. ", None, || {
+        panic!("unexpected shortcut")
+    })
+    .unwrap();
+    owner.sync(&mut q).unwrap();
+    assert!(owner.owner.is_some(), "original image lost ownership");
+    assert!(owner.last_read.is_none(), "original image was read");
     assert!(Command::new("wl-copy")
         .arg("https://example.org")
         .status()

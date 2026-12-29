@@ -37,9 +37,9 @@ if [[ -n ${2:-} ]]; then
   export HOME
   HOME=$(mktemp -d "${TMPDIR:?set artifact TMPDIR}/editor.XXXXXX")
   export XDG_CACHE_HOME="$HOME/cache" XDG_CONFIG_HOME="$HOME/config"
-  wtype -s 90000 & keyboard=$!
-  timeout 55 "$2" --ozone-platform=wayland --disable-gpu --disable-background-networking --no-first-run & editor=$!
-  for i in {1..350}; do
+  wtype -s 240000 & keyboard=$!
+  timeout 200 "$2" --ozone-platform=wayland --disable-gpu --disable-background-networking --no-first-run & editor=$!
+  for i in {1..1650}; do
     [[ -f $HOME/ready ]] && break
     kill -0 "$editor"
     sleep .1

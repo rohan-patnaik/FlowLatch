@@ -34,18 +34,19 @@ Try copying a harmless URL. Dictate in an empty editor, wait for insertion to fi
 
 ## How it works
 
-- Save the regular clipboard's advertised formats in memory. Leave the primary selection alone. Use accessibility for selected text, avoiding a synthesized Ctrl+C in terminals.
+- With a Firefox image offering both PNG and Mozilla HTML context, leave the original clipboard with Firefox. Some image formats time out on XWayland. For a single line of up to 4,096 UTF-8 bytes without control characters, send plain text over stdin to `/usr/bin/wtype`. This requires Wayland virtual keyboard support. Keep the editor focused until insertion finishes. A shortcut or focus change can interrupt typing. No automatic retry follows an attempted delivery.
+- Otherwise, save the regular clipboard's distinct payload formats in memory, skipping the X11 `SAVE_TARGETS` control request. Leave the primary selection alone. Use accessibility for selected text, avoiding a synthesized Ctrl+C in terminals.
 - Offer plain text and optional HTML with a sensitive-content hint. Some clipboard managers ignore this hint.
 - Send the paste shortcut. Allow at least 380 ms for a delayed reader, then require 160 ms of quiet after the last read, up to 1.6 seconds. Report a timeout if nothing reads the offer.
 - Restore the saved formats only while still owning the clipboard. Even a new copy of the same text can replace the temporary offer.
 
-The patch declines insertion on recognized protected selections, unsupported formats, more than 64 formats, over 32 MiB of combined data or reads taking over 800 ms. It adds no clipboard history. Other apps with clipboard access may still see temporary text. Wayland has no atomic clipboard swap or reliable editor acknowledgement. A competing clipboard manager, one-shot source, stalled editor or immediate paste can race restoration. The restored offer lasts until another copy or helper exit.
+The patch declines recognized protected selections and offers with more than 64 formats. Clipboard-based insertion also refuses unsupported or unreadable payloads, more than 32 MiB of combined data or reads taking over 800 ms. Multiline text uses this clipboard route to avoid sending Enter or Tab. If an image blocks it, save the image and copy plain text first. It adds no clipboard history. Other apps with clipboard access may still see temporary text. Wayland has no atomic clipboard swap or reliable editor acknowledgement. A competing clipboard manager, one-shot source, stalled editor or immediate paste can race restoration. The restored offer lasts until another copy or helper exit.
 
 ## Regression tests
 
 The headless suite covers a watcher reading before a delayed editor, rich text, Unicode, repeated dictation, concurrent copies, failed keystrokes, protected content, empty and binary selections, and primary selection isolation.
 
-For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture uses a blank contenteditable field, synthetic text and a second paste 600 ms after the first shortcut. It checks the exact final text without a microphone or cloud account.
+For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture checks that an unresponsive Firefox-style image owner keeps its clipboard during direct input, then uses a blank contenteditable field, synthetic text and a second paste 600 ms after the first shortcut. It checks the exact final text without a microphone or cloud account.
 
 ## Provenance
 
