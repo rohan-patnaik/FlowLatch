@@ -34,6 +34,18 @@ Finish any dictation and quit the community app normally. Then run the following
 
 Try copying a harmless URL. Dictate in an empty editor, wait for insertion to finish, then press Ctrl+V. The sentence should appear once, followed by the URL. To return to the packaged helper, quit Flow and open the original launcher. This wrapper leaves the package, shortcuts and autostart files alone. It runs the existing app with its usual profile, network behavior, logging and permissions.
 
+## Dictate after copying a sensitive item
+
+By default, FlowLatch skips insertion when a clipboard item carries a KDE password-manager hint or a KeePassXC marker. Speech recognition can succeed while the text box stays empty.
+
+To prioritize dictation for one session, quit Flow and launch your updated build with the flag below.
+
+```bash
+./run.py "$build" --allow-sensitive
+```
+
+**Restored items can outlive a password manager's auto-clear timer.** When insertion uses the clipboard, FlowLatch reads the marked item into memory and restores it with its markers unless you copied something newer. This can also defeat a one-time paste limit. Copy something else to replace the restored item. Quit Flow and relaunch without the flag to return to the default.
+
 ## How it works
 
 - For a single line of up to 4,096 printable ASCII characters with at most 13 distinct characters and a Firefox image offering both PNG and Mozilla HTML context, leave the clipboard with Firefox. Send plain text over stdin to `/usr/bin/wtype`. This requires Wayland virtual keyboard support. Keep the editor focused until insertion finishes. A shortcut or focus change can interrupt typing. No automatic retry follows an attempted delivery.
@@ -45,13 +57,13 @@ Try copying a harmless URL. Dictate in an empty editor, wait for insertion to fi
 - Send the paste shortcut. Allow at least 380 ms for a delayed reader, then require 160 ms of quiet after the last read, up to 1.6 seconds. Report a timeout if nothing reads the offer.
 - Restore the saved formats only while still owning the clipboard. Even a new copy of the same text can replace the temporary offer.
 
-The patch declines recognized protected selections and offers with more than 64 formats. Clipboard-based insertion also refuses unreadable required payloads, more than 32 MiB of combined data or reads taking over 800 ms. It adds no clipboard history. Other apps with clipboard access may still see temporary text. Wayland has no atomic clipboard swap or reliable editor acknowledgement. A competing clipboard manager, one-shot source, stalled editor or immediate paste can race restoration. The restored offer lasts until another copy or helper exit.
+Both modes reject offers with more than 64 formats. Clipboard-based insertion also refuses unreadable required payloads, more than 32 MiB of combined data or reads taking over 800 ms. It adds no clipboard history. Other apps with clipboard access may still see temporary text. Wayland has no atomic clipboard swap or reliable editor acknowledgement. A competing clipboard manager, one-shot source, stalled editor or immediate paste can race restoration. The restored offer lasts until another copy or helper exit.
 
 ## Regression tests
 
 The headless suite checks PNG and HTML restoration with stalled Firefox conversions, preservation of responsive formats, refusal on partial transfers, a watcher reading before a delayed editor, rich text, Unicode, repeated dictation, concurrent copies, failed keystrokes, protected content, empty and binary selections, and primary selection isolation.
 
-For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture checks that short printable ASCII input leaves a Firefox-style image with its owner, then verifies a multiline paste with a blank line, Unicode, exact PNG restoration and no Enter, Tab or Backspace key events. It also checks a manual link paste 600 ms after the final dictation shortcut. It checks the exact final text without a microphone or cloud account.
+For the optional end-to-end editor check, put [editor.cjs](tests/editor.cjs) in a **disposable** unpacked Electron runtime as `resources/app/main.js` with a minimal `resources/app/package.json` containing `{"name":"paste-test","version":"1.0.0","main":"main.js"}`. Set `FLOWLATCH_TEST_ELECTRON` to the absolute path of that runtime's executable before building. Never modify your installed editor. The fixture checks that short printable ASCII input leaves a Firefox-style image with its owner, then verifies a multiline paste with a blank line, Unicode, exact PNG restoration and no Enter, Tab or Backspace key events. It also checks that a manual paste 600 ms after the final dictation shortcut inserts the original sensitivity-marked link. It checks the exact final text without a microphone or cloud account.
 
 ## Provenance
 

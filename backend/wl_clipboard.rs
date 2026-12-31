@@ -43,7 +43,7 @@ impl State {
         Ok(())
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, allow_sensitive: bool) -> Result<()> {
         if self.generation == 0 {
             return Err("missing initial clipboard event".into());
         }
@@ -52,10 +52,11 @@ impl State {
         }
         if self.formats.is_empty()
             || self.formats.len() > 64
-            || self
-                .formats
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(SECRET) || m == "application/x-keepassxc")
+            || (!allow_sensitive
+                && self.formats.iter().any(|m| {
+                    m.eq_ignore_ascii_case(SECRET)
+                        || m.eq_ignore_ascii_case("application/x-keepassxc")
+                }))
         {
             return Err("protected or unsupported clipboard".into());
         }
@@ -273,7 +274,9 @@ pub fn paste(text: &str, html: Option<&str>, chord: impl FnOnce() -> Result<()>)
     let device = manager.get_data_device(&seat, &handle, ());
     let mut state = State::default();
     state.sync(&mut q)?;
-    state.validate()?;
+    state.validate(
+        std::env::var_os("FLOWLATCH_ALLOW_SENSITIVE").as_deref() == Some(std::ffi::OsStr::new("1")),
+    )?;
     if direct_image_text(&state.formats, text) {
         // Do not retry by pasting after a partial keyboard delivery.
         return type_literal(text);
@@ -587,8 +590,31 @@ mod tests {
             assert_eq!(paste_bytes(&[]), replacement.as_bytes());
         }
         copy(&["--sensitive", "protected"]);
-        assert!(paste("spoken", None, || panic!()).is_err());
+        let mut sensitive_reader = None;
+        paste("spoken", None, || {
+            sensitive_reader = Some(std::thread::spawn(|| {
+                assert_eq!(paste_bytes(&["-t", "text/plain"]), b"spoken");
+            }));
+            Ok(())
+        })
+        .unwrap();
+        sensitive_reader.unwrap().join().unwrap();
         assert_eq!(paste_bytes(&[]), b"protected");
+        assert_eq!(paste_bytes(&["-t", SECRET]), b"secret");
+        let owner = serve(vec![
+            ("text/plain".into(), b"synthetic".to_vec()),
+            ("application/x-keepassxc".into(), vec![0, 1, 2]),
+        ]);
+        assert!(paste("failed", None, || Err("chord".into())).is_err());
+        owner.join().unwrap();
+        assert_eq!(paste_bytes(&["-t", "application/x-keepassxc"]), [0, 1, 2]);
+        assert_eq!(paste_bytes(&[]), b"synthetic");
+        paste("spoken", None, || {
+            copy(&["newer"]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(paste_bytes(&[]), b"newer");
         copy(&["--type", "image/png", "binary-placeholder"]);
         assert!(paste("test", None, || Ok(())).is_err());
         assert_eq!(paste_bytes(&["--type", "image/png"]), b"binary-placeholder");
@@ -710,6 +736,21 @@ fn test_offer(data: Data) -> (State, wayland_client::EventQueue<State>, Manager,
 
 #[test]
 #[ignore]
+fn test_sensitive_policy() {
+    assert!(std::env::var("XDG_RUNTIME_DIR")
+        .unwrap()
+        .contains("/wispr-test."));
+    assert!(std::env::var_os("FLOWLATCH_ALLOW_SENSITIVE").is_none());
+    for mime in [SECRET, "application/x-keepassxc"] {
+        let (_owner, _queue, _manager, _device) =
+            test_offer(vec![(mime.into(), b"marker".to_vec())]);
+        let err = paste("blocked", None, || panic!()).unwrap_err();
+        assert_eq!(err.to_string(), "protected or unsupported clipboard");
+    }
+}
+
+#[test]
+#[ignore]
 fn test_editor() {
     use std::process::Command;
     assert!(std::env::var("XDG_RUNTIME_DIR")
@@ -723,6 +764,7 @@ fn test_editor() {
     let mut protected = image.clone();
     protected.push((SECRET.into(), b"secret".to_vec()));
     let (_secret, _queue, _manager, _device) = test_offer(protected);
+    // An unreadable selection must remain untouched even with the opt-in.
     assert!(paste("protected\ntext", None, || panic!()).is_err());
     let (mut owner, mut q, _manager, _device) = test_offer(image);
     paste("Dictation! 123. ", None, || panic!("unexpected shortcut")).unwrap();
@@ -753,7 +795,7 @@ fn test_editor() {
     assert!(restored.status.success());
     assert_eq!(restored.stdout, PNG);
     assert!(Command::new("wl-copy")
-        .arg("https://example.org")
+        .args(["--sensitive", "https://example.org"])
         .status()
         .unwrap()
         .success());

@@ -3,7 +3,7 @@
 set -euo pipefail
 testbin=$(realpath -e "$1")
 available=$("$testbin" --list --ignored)
-for name in tests::isolated_wayland test_editor; do
+for name in tests::isolated_wayland test_sensitive_policy test_editor; do
   grep -Fxq "backend::wl_clipboard::${name}: test" <<<"$available" || {
     echo "Expected ignored clipboard test missing: $name" >&2
     exit 1
@@ -32,6 +32,9 @@ for i in {1..100}; do
   sleep .05
 done
 test -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:?missing private Wayland socket}"
+unset FLOWLATCH_ALLOW_SENSITIVE
+"$testbin" --ignored --exact backend::wl_clipboard::test_sensitive_policy
+export FLOWLATCH_ALLOW_SENSITIVE=1
 "$testbin" --ignored --exact backend::wl_clipboard::tests::isolated_wayland
 if [[ -n ${2:-} ]]; then
   export HOME

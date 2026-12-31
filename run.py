@@ -25,9 +25,14 @@ def digest(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("build", type=Path)
     parser.add_argument("--check", action="store_true", help="stage and verify without launching")
+    parser.add_argument(
+        "--allow-sensitive", action="store_true",
+        help="allow dictation over sensitive clipboard items for this launch; "
+             "restored items may outlive their original auto-clear timer",
+    )
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run as your desktop user")
@@ -56,7 +61,13 @@ def main():
                 parser.error(f"staging mismatch at {rel}")
         print("Staged FlowLatch helper SHA-256", sha, flush=True)
         if not args.check:
-            return subprocess.call([str(root / "AppRun")])
+            env = os.environ.copy()
+            # Require explicit consent on each launch, even from a shell
+            # with an old helper setting still exported.
+            env.pop("FLOWLATCH_ALLOW_SENSITIVE", None)
+            if args.allow_sensitive:
+                env["FLOWLATCH_ALLOW_SENSITIVE"] = "1"
+            return subprocess.call([str(root / "AppRun")], env=env)
 
 
 if __name__ == "__main__":
